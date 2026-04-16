@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>Nuclear Fuel Dashboard - Heatmap Enhanced</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation"></script>
+
+<style>
+  html, body { height: 100vh; margin: 0; overflow: hidden; background-color: #f1f5f9; font-family: 'Inter', sans-serif; }
+  .dashboard-container { display: grid; grid-template-columns: 320px 1fr; height: 100vh; padding: 10px; gap: 10px; }
+  .panel { background: white; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); display: flex; flex-direction: column; overflow: hidden; border: 1px solid #e2e8f0; }
+  .scroll-area { overflow-y: auto; flex: 1; padding: 15px; }
+  canvas { width: 100% !important; height: 100% !important; }
+  .metric-card { background: #f8fafc; padding: 8px 12px; border-radius: 8px; border-left: 4px solid #3b82f6; margin-bottom: 6px; }
+</style>
+</head>
+<body>
+
+<div class="dashboard-container">
+  <aside class="panel">
+    <div class="scroll-area space-y-6">
+      <section>
+        <h2 class="text-lg font-bold text-gray-800 mb-3 border-b pb-1">Parameters</h2>
+        <div class="space-y-3 text-sm">
+          <div><label class="block font-medium text-gray-600">Fuel / Bond Type</label>
+            <div class="flex gap-1">
+              <select id="fuel" class="w-1/2 border p-2 rounded bg-gray-50"></select>
+              <select id="bond" class="w-1/2 border p-2 rounded bg-gray-50">
+                <option value="Na_Bond">Na-Bond</option>
+                <option value="He_Bond">He-Bond</option>
+              </select>
+            </div>
+          </div>
+          <div><label class="block font-medium text-gray-600">Clad / Coolant Type</label>
+            <div class="flex gap-1">
+              <select id="clad" class="w-1/2 border p-2 rounded bg-gray-50"></select>
+              <select id="cool" class="w-1/2 border p-2 rounded bg-gray-50"></select>
+            </div>
+          </div>
+          <div class="pt-2"><label class="flex justify-between text-gray-600">Linear Heat Rate <span id="q_val" class="text-blue-600 font-bold"></span></label><input id="qmax" type="range" min="50" max="500" value="200" class="w-full h-2 bg-gray-200 rounded-lg cursor-pointer"></div>
+          <div><label class="flex justify-between text-gray-600">Inlet Temp. <span id="tc_val" class="text-blue-600 font-bold"></span></label><input id="tcool" type="range" min="150" max="700" value="400" class="w-full h-2 bg-gray-200 rounded-lg cursor-pointer"></div>
+          <div><label class="flex justify-between text-gray-600">z Position <span id="z_val" class="text-blue-600 font-bold"></span></label><input id="z" type="range" min="-0.5" max="0.5" step="0.01" value="0" class="w-full h-2 bg-gray-200 rounded-lg cursor-pointer"></div>
+        </div>
+      </section>
+
+      <section>
+        <h2 class="text-lg font-bold text-gray-800 mb-3 border-b pb-1">Real-time Monitoring</h2>
+        <div id="results" class="text-[13px]"></div>
+        <div id="warning" class="mt-4 p-2 text-center font-bold text-red-600 bg-red-50 rounded hidden">⚠️ FUEL MELTING DETECTED</div>
+      </section>
+    </div>
+  </aside>
+
+  <main class="grid grid-cols-2 gap-2 h-full">
+    <div class="panel p-4 flex flex-row items-center justify-center relative bg-slate-50">
+      <span class="absolute top-3 left-4 text-xs font-bold text-gray-400 uppercase tracking-wider">Cross-section Heatmap</span>
+      <div class="h-full aspect-square relative">
+        <canvas id="heatmap"></canvas>
+      </div>
+      <div class="h-[80%] w-16 ml-6 flex flex-col items-center">
+        <canvas id="legend" width="60"></canvas>
+      </div>
+    </div>
+
+    <div class="grid grid-rows-2 gap-2">
+      <div class="panel p-4 relative">
+        <span class="absolute top-3 left-4 text-xs font-bold text-gray-400 uppercase tracking-wider">Axial Temperature Profile</span>
+        <canvas id="axialChart"></canvas>
+      </div>
+      <div class="panel p-4 relative">
+        <span class="absolute top-3 left-4 text-xs font-bold text-gray-400 uppercase tracking-wider">Radial Gradient T(r)</span>
+        <canvas id="radialChart"></canvas>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+const MAT = {
+  coolant: { Na: 50000, H2O: 30000, He: 3000 },
+  cladding: { SS316: 20, Zircaloy: 17, HT9: 28 },
+  bond: { Na_Bond: 62, He_Bond: 0.25 },
+  fuel: { MOX: { k: 2.5, T_melt: 2750 }, Metal: { k: 15, T_melt: 1200 }, UO2: { k: 3, T_melt: 2800 } },
+  geometry: { r_fuel: 0.003, r_ci: 0.0031, r_co: 0.0037, L_ext: 1.1 }
+};
+
+let axialChart, radialChart;
+
+function init() {
+  const f = document.getElementById('fuel'), cl = document.getElementById('clad'), co = document.getElementById('cool');
+  Object.keys(MAT.fuel).forEach(k => f.add(new Option(k, k)));
+  Object.keys(MAT.cladding).forEach(k => cl.add(new Option(k, k)));
+  Object.keys(MAT.coolant).forEach(k => co.add(new Option(k, k)));
+  initCharts();
+  update();
+}
+
+function calcFuelTemp(z, q, Tc, f, b, cl, coolKey) {
+  let q_local = q * Math.cos(Math.PI * z / MAT.geometry.L_ext) * 100;
+  const g = MAT.geometry;
+  const h = MAT.coolant[coolKey], k_c = MAT.cladding[cl], k_f = MAT.fuel[f].k;
+  const dTc = q_local / (2 * Math.PI * g.r_co * h);
+  const dTk = (q_local / (2 * Math.PI * k_c)) * Math.log(g.r_co / g.r_ci);
+  const dTb = b === "Na_Bond" ? (q_local / (2 * Math.PI * MAT.bond.Na_Bond)) * Math.log(g.r_ci / g.r_fuel) : q_local / (2 * Math.PI * g.r_fuel * (MAT.bond.He_Bond / Math.max(g.r_ci-g.r_fuel, 1e-6)));
+  const dTf = q_local / (4 * Math.PI * k_f);
+  return { Tco: Tc + dTc, Tci: Tc + dTc + dTk, Tfs: Tc + dTc + dTk + dTb, Tfc: Tc + dTc + dTk + dTb + dTf, q_local, dTc, dTk, dTb, dTf };
+}
+
+function initCharts() {
+  axialChart = new Chart(document.getElementById('axialChart'), {
+    type: 'line',
+    data: { labels: [], datasets: [
+      { label: 'T_center [°C]', borderColor: '#3b82f6', data: [], yAxisID: 'y', tension: 0.3, pointRadius: 0 },
+      { label: 'Heat [W/m]', borderColor: '#f87171', data: [], yAxisID: 'y1', tension: 0.3, borderDash: [4,2], pointRadius: 0 }
+    ]},
+    options: { responsive: true, maintainAspectRatio: false, scales: { y: { title: { display: true, text: 'Temp [°C]' }}, y1: { position: 'right', title: { display: true, text: 'Heat [W/m]' }} } }
+  });
+
+  radialChart = new Chart(document.getElementById('radialChart'), {
+    type: 'line',
+    data: { datasets: [{ label: 'Radial Profile', borderColor: '#10b981', backgroundColor: '#10b981', data: [], tension: 0, fill: false, borderWidth: 3 }] },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      scales: {
+        x: { type: 'linear', title: { display: true, text: 'Radius [m]' }, min: 0, max: 0.004 },
+        y: { title: { display: true, text: 'Temperature [°C]' } }
+      },
+      plugins: {
+        annotation: {
+          annotations: {
+            f: { type: 'line', xMin: MAT.geometry.r_fuel, xMax: MAT.geometry.r_fuel, borderColor: 'rgba(0,0,0,0.3)', label: { display: true, content: 'Fuel/Gap', position: 'start', font: {size: 10} }},
+            c: { type: 'line', xMin: MAT.geometry.r_co, xMax: MAT.geometry.r_co, borderColor: 'rgba(0,0,0,0.3)', label: { display: true, content: 'Clad/Coolant', position: 'end', font: {size: 10} }}
+          }
+        }
+      }
+    }
+  });
+}
+
+function update() {
+  const q = +document.getElementById('qmax').value, Tc = +document.getElementById('tcool').value, z = +document.getElementById('z').value;
+  const f = document.getElementById('fuel').value, b = document.getElementById('bond').value, cl = document.getElementById('clad').value, co = document.getElementById('cool').value;
+
+  document.getElementById('q_val').innerText = `${q} W/cm`;
+  document.getElementById('tc_val').innerText = `${Tc} °C`;
+  document.getElementById('z_val').innerText = `${z.toFixed(2)} m`;
+
+  const res = calcFuelTemp(z, q, Tc, f, b, cl, co);
+  
+  document.getElementById('results').innerHTML = `
+    <div class="metric-card"><span>Center (T_fc):</span> <b class="float-right text-red-600">${res.Tfc.toFixed(1)} °C</b></div>
+    <div class="metric-card"><span>Surface (T_fs):</span> <b class="float-right">${res.Tfs.toFixed(1)} °C</b></div>
+    <div class="metric-card"><span>Clad ID (T_ci):</span> <b class="float-right">${res.Tci.toFixed(1)} °C</b></div>
+    <div class="metric-card"><span>Clad OD (T_co):</span> <b class="float-right">${res.Tco.toFixed(1)} °C</b></div>
+    <div class="metric-card"><span>Inlet (T_c):</span> <b class="float-right text-blue-600">${Tc.toFixed(1)} °C</b></div>
+    <div class="grid grid-cols-2 gap-2 mt-2 pt-2 border-t">
+      <div class="text-[11px]">Fuel ΔT: <b>${res.dTf.toFixed(1)}</b></div>
+      <div class="text-[11px]">Gap ΔT: <b>${res.dTb.toFixed(1)}</b></div>
+      <div class="text-[11px]">Clad ΔT: <b>${res.dTk.toFixed(1)}</b></div>
+      <div class="text-[11px]">Coolant ΔT: <b>${res.dTc.toFixed(1)}</b></div>
+    </div>
+  `;
+
+  document.getElementById('warning').classList.toggle('hidden', res.Tfc <= MAT.fuel[f].T_melt);
+  drawEnhancedHeatmap(res, Tc);
+
+  // Charts update
+  let labels = [], Td = [], Qd = [];
+  for(let i=0; i<=50; i++) {
+    let zz = -0.5 + i/50, r = calcFuelTemp(zz, q, Tc, f, b, cl, co);
+    labels.push(zz.toFixed(2)); Td.push(r.Tfc); Qd.push(r.q_local);
+  }
+  axialChart.data.labels = labels; axialChart.data.datasets[0].data = Td; axialChart.data.datasets[1].data = Qd; axialChart.update('none');
+
+  radialChart.data.datasets[0].data = [
+    {x:0, y:res.Tfc}, {x:MAT.geometry.r_fuel, y:res.Tfs}, {x:MAT.geometry.r_ci, y:res.Tci}, {x:MAT.geometry.r_co, y:res.Tco}, {x:0.004, y:Tc}
+  ];
+  radialChart.update('none');
+}
+
+function drawEnhancedHeatmap(res, Tc) {
+  const canvas = document.getElementById('heatmap'), ctx = canvas.getContext('2d'), size = 600;
+  canvas.width = size; canvas.height = size;
+  const cx = size/2, cy = size/2, scale = (size*0.4)/MAT.geometry.r_co;
+  
+  // 1. Draw Background Temperature Map
+  const imgData = ctx.createImageData(size, size);
+  for(let y=0; y<size; y++) {
+    for(let x=0; x<size; x++) {
+      const dx=(x-cx)/scale, dy=(y-cy)/scale, r=Math.sqrt(dx*dx+dy*dy), idx=(y*size+x)*4;
+      if(r > MAT.geometry.r_co) continue;
+      
+      let T;
+      if(r <= MAT.geometry.r_fuel) T = res.Tfc - (res.Tfc - res.Tfs)*(r/MAT.geometry.r_fuel)**2;
+      else if(r <= MAT.geometry.r_ci) T = res.Tfs;
+      else T = res.Tci;
+
+      const ratio = Math.max(0, Math.min(1, (T - Tc)/(res.Tfc - Tc + 0.1)));
+      imgData.data[idx] = 255 * ratio;       // Red
+      imgData.data[idx+1] = 0;               // Green
+      imgData.data[idx+2] = 255 * (1-ratio); // Blue
+      imgData.data[idx+3] = 255;             // Alpha
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+
+  // 2. Draw Boundary Lines & Labels
+  ctx.strokeStyle = "rgba(255,255,255,0.7)";
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([5, 3]);
+
+  const layers = [
+    {r: MAT.geometry.r_fuel, label: "Fuel"},
+    {r: MAT.geometry.r_ci, label: "Gap"},
+    {r: MAT.geometry.r_co, label: "Cladding"}
+  ];
+
+  ctx.font = "bold 12px Inter";
+  ctx.fillStyle = "white";
+  layers.forEach(layer => {
+    ctx.beginPath();
+    ctx.arc(cx, cy, layer.r * scale, 0, Math.PI * 2);
+    ctx.stroke();
+    // Label placement
+    ctx.fillText(layer.label, cx + (layer.r * scale) - 25, cy - 5);
+  });
+
+  // 3. Draw Legend (Gradient Bar with Temp)
+  const lCanvas = document.getElementById('legend'), lCtx = lCanvas.getContext('2d');
+  lCanvas.height = 400;
+  lCtx.clearRect(0, 0, 60, 400);
+  
+  const barHeight = 300, barWidth = 20, startY = 50;
+  const grad = lCtx.createLinearGradient(0, startY, 0, startY + barHeight);
+  grad.addColorStop(0, "red");
+  grad.addColorStop(1, "blue");
+  
+  lCtx.fillStyle = grad;
+  lCtx.fillRect(0, startY, barWidth, barHeight);
+  
+  // Legend Scale Text
+  lCtx.fillStyle = "#334155";
+  lCtx.font = "12px sans-serif";
+  const steps = 5;
+  for(let i=0; i<=steps; i++) {
+    const y = startY + (barHeight * i / steps);
+    const temp = res.Tfc - ((res.Tfc - Tc) * i / steps);
+    lCtx.fillText(`${temp.toFixed(0)}°C`, barWidth + 5, y + 5);
+    // Tick marks
+    lCtx.beginPath();
+    lCtx.moveTo(barWidth, y); lCtx.lineTo(barWidth-5, y);
+    lCtx.stroke();
+  }
+}
+
+document.querySelectorAll('input, select').forEach(el => el.oninput = update);
+window.onload = init;
+</script>
+</body>
+</html>
